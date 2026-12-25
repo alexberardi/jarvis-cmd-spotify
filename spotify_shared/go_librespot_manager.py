@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -109,6 +110,24 @@ def _log_path() -> Path:
 
 def _config_yaml_path() -> Path:
     return _go_librespot_config_dir() / "config.yml"
+
+
+def _account_dir(account: str) -> Path:
+    """A person's own go-librespot dir: its state.json caches their session, never the home's."""
+    return _config_root() / "accounts" / account
+
+
+def _account_path() -> Path:
+    """Names the person whose spotify_token session is running; absent means zeroconf."""
+    return _config_root() / "go-librespot.account"
+
+
+def current_account() -> str | None:
+    """The Spotify username the daemon was started as, or None for the zeroconf pairing."""
+    try:
+        return _account_path().read_text().strip() or None
+    except OSError:
+        return None
 
 
 def _credentials_path() -> Path:
@@ -271,7 +290,7 @@ def stop() -> None:
     _clear_pid()
 
 
-def _write_config(device_name: str) -> None:
+def _write_config(device_name: str, account: str | None = None, token: str = "") -> Path:
     """Render config.yml for go-librespot.
 
     ``volume_steps: 100`` makes the HTTP API's ``volume`` field a direct
@@ -284,9 +303,28 @@ def _write_config(device_name: str) -> None:
     to re-select "Jarvis" in their phone's Spotify app every reboot.
     Default in go-librespot 0.7.2 is ``false``, which is why empty stub
     state.json files have been the steady state on existing nodes.
+
+    With ``account`` it logs in as that person with ``spotify_token`` in their
+    own dir instead: go-librespot 0.7.2 prefers any credentials already in
+    state.json over the token, so sharing the zeroconf dir would play as the
+    home (and overwrite its pairing). ``zeroconf_enabled`` keeps the speaker
+    castable from a phone meanwhile. Returns the config dir.
     """
-    cfg_dir: Path = _go_librespot_config_dir()
+    cfg_dir: Path = _account_dir(account) if account else _go_librespot_config_dir()
     cfg_dir.mkdir(parents=True, exist_ok=True)
+    credentials: str = (
+        "zeroconf_enabled: true\n"
+        "credentials:\n"
+        "  type: spotify_token\n"
+        "  spotify_token:\n"
+        f"    username: {account}\n"
+        f"    access_token: {token}\n"
+    ) if account else (
+        "credentials:\n"
+        "  type: zeroconf\n"
+        "  zeroconf:\n"
+        "    persist_credentials: true\n"
+    )
 
     yaml: str = (
         f"device_name: {device_name}\n"
@@ -297,23 +335,24 @@ def _write_config(device_name: str) -> None:
         "initial_volume: 100\n"
         "normalisation_disabled: false\n"
         "log_level: info\n"
-        "credentials:\n"
-        "  type: zeroconf\n"
-        "  zeroconf:\n"
-        "    persist_credentials: true\n"
+        f"{credentials}"
         "server:\n"
         "  enabled: true\n"
         f"  address: {API_HOST}\n"
         f"  port: {API_PORT}\n"
     )
-    _config_yaml_path().write_text(yaml)
+    (cfg_dir / "config.yml").write_text(yaml)
+    return cfg_dir
 
 
-def _build_argv(bin_path: Path) -> list[str]:
-    return [str(bin_path), "--config_dir", str(_go_librespot_config_dir())]
+def _build_argv(bin_path: Path, cfg_dir: Path) -> list[str]:
+    return [str(bin_path), "--config_dir", str(cfg_dir)]
 
 
-def start(device_name: str, env: dict[str, str] | None = None) -> int:
+def start(
+    device_name: str, env: dict[str, str] | None = None,
+    account: str | None = None, token: str = "",
+) -> int:
     """Start go-librespot. Idempotent — returns existing PID if running.
 
     Downloads the binary on first call if it isn't installed yet.
@@ -321,6 +360,9 @@ def start(device_name: str, env: dict[str, str] | None = None) -> int:
     PulseAudio routes audio to a connected Bluetooth speaker; the env is
     captured at process start, so a connect/disconnect after start requires
     a ``restart()`` to take effect.
+
+    A running daemon is left as it is, whichever account it plays as. A new
+    one uses the zeroconf pairing, or ``account``'s ``token`` (see use_token).
     """
     existing_pid: int | None = _read_pid()
     if existing_pid is not None and _process_alive(existing_pid):
@@ -331,12 +373,12 @@ def start(device_name: str, env: dict[str, str] | None = None) -> int:
     except RuntimeError as e:
         raise GoLibrespotMissingError(str(e)) from e
 
-    _write_config(device_name)
+    cfg_dir: Path = _write_config(device_name, account, token)
 
     proc_env: dict[str, str] = dict(env) if env is not None else _default_env()
     _log_path().parent.mkdir(parents=True, exist_ok=True)
 
-    argv: list[str] = _build_argv(bin_path)
+    argv: list[str] = _build_argv(bin_path, cfg_dir)
 
     log_handle = open(_log_path(), "ab", buffering=0)  # noqa: SIM115 — handle owned by child
     try:
@@ -353,6 +395,10 @@ def start(device_name: str, env: dict[str, str] | None = None) -> int:
         raise RuntimeError(f"go-librespot binary not executable: {e}") from e
 
     _write_pid(proc.pid)
+    if account:
+        _account_path().write_text(account)
+    else:
+        _account_path().unlink(missing_ok=True)
     logger.info("go-librespot started", pid=proc.pid, device_name=device_name)
     return proc.pid
 
@@ -361,6 +407,24 @@ def restart(device_name: str, env: dict[str, str] | None = None) -> int:
     """Stop + start. Used when BT routing changes (BT speaker connect/disconnect)."""
     stop()
     return start(device_name=device_name, env=env)
+
+
+def use_token(username: str, token: str, device_name: str) -> int:
+    """Play as ``username`` (their Spotify id) with their access token; restarts only on a change."""
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", username) or username.strip(".") == "":
+        raise ValueError(f"unexpected Spotify username: {username!r}")
+    pid: int | None = _read_pid()
+    if pid is not None and _process_alive(pid) and current_account() == username:
+        return pid
+    stop()
+    return start(device_name, account=username, token=token)
+
+
+def use_zeroconf(device_name: str) -> int:
+    """Back to the zeroconf pairing (the home's session, castable from phones)."""
+    if current_account() is not None:
+        stop()
+    return start(device_name)
 
 
 def reset_pairing() -> None:

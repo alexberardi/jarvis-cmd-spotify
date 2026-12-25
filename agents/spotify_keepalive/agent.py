@@ -214,12 +214,17 @@ class SpotifyKeepaliveAgent(IJarvisAgent):
         sink_changed: bool = current_sink != last_sink
 
         try:
-            if sink_changed and was_running:
+            if go_librespot_manager.current_account() and not go_librespot_manager.is_active():
+                # A person's voice session (#137) that has gone quiet: back to the home's
+                # zeroconf pairing so phones can pair again. Never while it plays.
+                logger.info("Spotify voice session idle; back to the zeroconf pairing")
+                pid: int = go_librespot_manager.use_zeroconf(device_name)
+            elif sink_changed and was_running:
                 logger.info(
                     "Audio sink changed; restarting go-librespot to pick up new routing",
                     from_sink=last_sink, to_sink=current_sink,
                 )
-                pid: int = go_librespot_manager.restart(device_name=device_name)
+                pid = go_librespot_manager.restart(device_name=device_name)
             else:
                 pid = go_librespot_manager.start(device_name=device_name)
         except GoLibrespotMissingError as e:

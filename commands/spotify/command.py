@@ -82,6 +82,8 @@ Installed as it is, this package makes the node a **Spotify Connect speaker**. O
 
 With no setup, Jarvis can still pause, skip, go back, change the volume, shuffle, repeat and say what's playing. To ask Jarvis to play something by name ("play Radiohead"), do the steps below once.
 
+Each person who signed in to Spotify in Jarvis hears their own account when they ask by voice to play something; the speaker goes back to the phone pairing once their music stops.
+
 ## Voice search (about 5 minutes)
 
 - A **free Spotify Developer account** — uses your regular Spotify login. No review process, no payment.
@@ -256,6 +258,7 @@ class SpotifyCommand(IJarvisMusicCommand):
 
     def __init__(self) -> None:
         self._storage = JarvisStorage("spotify")
+        self._person_ids: dict[str, str] = {}  # Jarvis user id -> their Spotify username
         self._cover: tuple[str, Any] | None = None  # (url, PlaybackArtwork): the current track's
 
     # -- Playback (IJarvisMusicCommand) ---------------------------------------
@@ -805,12 +808,35 @@ class SpotifyCommand(IJarvisMusicCommand):
         )
         return user_id
 
-    def _ensure_daemon_running(self) -> None:
-        """Start go-librespot. First call downloads the binary; subsequent
-        calls are idempotent. Pairing happens via Zeroconf — the user
+    def _person_token(self) -> dict[str, str] | None:
+        """``{"token", "account"}`` for whoever asked, or None (no sign-in, or an older SDK)."""
+        try:
+            from jarvis_command_sdk import get_access_token_info
+        except ImportError:  # SDK < 0.36
+            return None
+        info: dict[str, str] | None = get_access_token_info("spotify")
+        return info if info and info.get("token") else None
+
+    def _person_username(self, info: dict[str, str]) -> str:
+        """Their Spotify username (go-librespot logs in with it), from /me once per person."""
+        from spotify_shared.web_client import SpotifyClient
+
+        account: str = str(info.get("account"))
+        if account not in self._person_ids:
+            self._person_ids[account] = SpotifyClient(access_token=info["token"]).me()["id"]
+        return self._person_ids[account]
+
+    def _ensure_daemon_running(self, info: dict[str, str] | None = None) -> None:
+        """Start go-librespot as whoever asked. First call downloads the binary.
+
+        A person's own token (``info``, account not "home") switches the daemon
+        to their account; otherwise it runs the zeroconf pairing — the user
         selects this node in their phone's Spotify app once."""
         from spotify_shared import go_librespot_manager
-        go_librespot_manager.start(device_name=self._device_name())
+        if info is None or info.get("account") == "home":
+            go_librespot_manager.use_zeroconf(self._device_name())
+        else:
+            go_librespot_manager.use_token(self._person_username(info), info["token"], self._device_name())
 
     def _make_local_client(self) -> Any:
         """Build a LocalClient pointing at the daemon's HTTP API.
@@ -850,6 +876,17 @@ class SpotifyCommand(IJarvisMusicCommand):
             if not token:
                 return None
         return SpotifyClient(access_token=token)
+
+    def _call_with_token(self, token: str, fn: Any) -> tuple[Any, str | None]:
+        """Run a closure with a token from jarvisd, which refreshes it itself."""
+        from spotify_shared.web_client import SpotifyAuthError, SpotifyAPIError, SpotifyClient
+
+        try:
+            return fn(SpotifyClient(access_token=token)), None
+        except SpotifyAuthError:
+            return None, "auth_failed"
+        except SpotifyAPIError as e:
+            return None, f"api_error: {e}"
 
     def _call_with_refresh(self, fn: Any) -> tuple[Any, str | None]:
         """Run a closure against the Web API, refreshing the token once on 401."""
@@ -922,9 +959,18 @@ class SpotifyCommand(IJarvisMusicCommand):
         voice_command: str = request_info.voice_command if request_info else ""
         # Child content filter (#99). getattr: older SDKs lack the field.
         no_explicit: bool = getattr(request_info, "content_filter", None) == "no_explicit"
+        from spotify_shared.web_client import SpotifyAPIError, SpotifyAuthError
+        # Whoever asked: their own Spotify sign-in, the home's, or None (the integration secrets).
+        info: dict[str, str] | None = self._person_token()
 
         try:
-            self._ensure_daemon_running()
+            self._ensure_daemon_running(info)
+        except (SpotifyAuthError, SpotifyAPIError, KeyError, ValueError) as e:
+            logger.error("Spotify account switch failed", error=type(e).__name__)
+            return CommandResponse.error_response(
+                error_details="I couldn't reach your Spotify account. Try signing in to Spotify again in Jarvis.",
+                context_data={"error": "person_auth_failed"},
+            )
         except GoLibrespotMissingError as e:
             return CommandResponse.error_response(
                 error_details=(
@@ -983,7 +1029,10 @@ class SpotifyCommand(IJarvisMusicCommand):
         # raw voice phrase ("playlist" / "my X") so user playlists beat
         # coincidental catalog matches when the user explicitly asked for
         # one of their own playlists.
-        if not self._access_token() and not self._refresh_token():
+        call: Any = self._call_with_refresh
+        if info is not None:
+            call = lambda fn: self._call_with_token(info["token"], fn)  # noqa: E731
+        elif not self._access_token() and not self._refresh_token():
             return CommandResponse.error_response(
                 error_details=(
                     "To play something by name, open the Spotify package's settings in Jarvis, "
@@ -1001,7 +1050,7 @@ class SpotifyCommand(IJarvisMusicCommand):
         err: str | None = None
 
         if intent == "strong":
-            hit, err = self._call_with_refresh(
+            hit, err = call(
                 lambda c: c.find_user_playlist(
                     cleaned_query, allow_substring=True, no_explicit=no_explicit,
                 ),
@@ -1016,7 +1065,7 @@ class SpotifyCommand(IJarvisMusicCommand):
                     context_data={"error": "no_playlist_match", "query": cleaned_query},
                 )
         elif intent == "soft":
-            hit, err = self._call_with_refresh(
+            hit, err = call(
                 lambda c: c.find_user_playlist(
                     cleaned_query, allow_substring=True, no_explicit=no_explicit,
                 ),
@@ -1025,9 +1074,9 @@ class SpotifyCommand(IJarvisMusicCommand):
                 # No playlist for "play my X" — fall through to catalog search
                 # with the original phrase so e.g. "play my Beatles" still
                 # finds the artist.
-                hit, err = self._call_with_refresh(lambda c: c.search(query, no_explicit=no_explicit))
+                hit, err = call(lambda c: c.search(query, no_explicit=no_explicit))
         else:
-            hit, err = self._call_with_refresh(lambda c: c.search(query, no_explicit=no_explicit))
+            hit, err = call(lambda c: c.search(query, no_explicit=no_explicit))
 
         if err:
             return CommandResponse.error_response(
