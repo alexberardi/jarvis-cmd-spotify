@@ -234,3 +234,23 @@ def test_keepalive_restores_zeroconf_only_when_idle(home: Path, monkeypatch: pyt
     monkeypatch.setattr(glm, "is_active", lambda: False)
     asyncio.run(agent._keepalive_daemon())
     assert glm.current_account() is None
+
+
+def test_switching_people_wipes_the_previous_persons_dir(home: Path) -> None:
+    glm.use_token("alice", TOKEN, "Jarvis")
+    (home / "accounts" / "alice" / "state.json").write_text('{"credentials": {"data": "a"}}')
+    glm.use_token("bob", TOKEN, "Jarvis")
+    assert not (home / "accounts" / "alice").exists()
+    assert (home / "accounts" / "bob" / "config.yml").exists()
+
+
+def test_restart_during_a_person_session_wipes_their_dir(home: Path) -> None:
+    pairing = home / "go-librespot" / "state.json"
+    glm.start("Jarvis")
+    pairing.write_text(json.dumps({"credentials": {"username": "household", "data": "blob"}}))
+    glm.use_token("alice", TOKEN, "Jarvis")
+    (home / "accounts" / "alice" / "state.json").write_text('{"credentials": {"data": "a"}}')
+    glm.restart("Jarvis")  # the keepalive's sink-change branch
+    assert list((home / "accounts").iterdir()) == []
+    assert glm.current_account() is None
+    assert json.loads(pairing.read_text())["credentials"]["data"] == "blob"

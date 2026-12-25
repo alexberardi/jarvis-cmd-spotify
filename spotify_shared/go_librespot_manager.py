@@ -376,6 +376,13 @@ def start(
     except RuntimeError as e:
         raise GoLibrespotMissingError(str(e)) from e
 
+    # no one's saved credential or token outlives their session (switch, restart, zeroconf)
+    accounts: Path = _config_root() / "accounts"
+    if accounts.is_dir():
+        for d in accounts.iterdir():
+            if d.name != account:
+                shutil.rmtree(d, ignore_errors=True)
+
     cfg_dir: Path = _write_config(device_name, account, token)
 
     proc_env: dict[str, str] = dict(env) if env is not None else _default_env()
@@ -432,9 +439,7 @@ def use_zeroconf(device_name: str) -> int:
     """Back to the zeroconf pairing (the home's session, castable from phones)."""
     account: str | None = current_account()
     if account is not None:
-        stop()
-        # their saved credential and access token stay on the node no longer than the session
-        shutil.rmtree(_account_dir(account), ignore_errors=True)
+        stop()  # start() then wipes their dir
     return start(device_name)
 
 

@@ -220,6 +220,7 @@ class SpotifyKeepaliveAgent(IJarvisAgent):
                 logger.info("Spotify voice session idle; back to the zeroconf pairing")
                 pid: int = go_librespot_manager.use_zeroconf(device_name)
             elif sink_changed and was_running:
+                # ends a person's voice session too: their token isn't kept, so it comes back on zeroconf
                 logger.info(
                     "Audio sink changed; restarting go-librespot to pick up new routing",
                     from_sink=last_sink, to_sink=current_sink,
