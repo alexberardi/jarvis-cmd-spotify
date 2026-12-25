@@ -920,6 +920,8 @@ class SpotifyCommand(IJarvisMusicCommand):
         from spotify_shared.local_client import LocalAPIError, LocalAPIUnavailable
         query: str | None = kwargs.get("query")
         voice_command: str = request_info.voice_command if request_info else ""
+        # Child content filter (#99). getattr: older SDKs lack the field.
+        no_explicit: bool = getattr(request_info, "content_filter", None) == "no_explicit"
 
         try:
             self._ensure_daemon_running()
@@ -959,6 +961,12 @@ class SpotifyCommand(IJarvisMusicCommand):
         # fires AFTER the wake duck has released — otherwise the first
         # seconds of audio go into the duck null sink and the user hears
         # music start mid-track.
+        if not query and no_explicit:
+            # Resume continues whatever played last, maybe an adult's explicit context.
+            return CommandResponse.error_response(
+                error_details="Tell me what to play on Spotify.",
+                context_data={"error": "query_required"},
+            )
         if not query:
             def _do_resume() -> None:
                 try:
@@ -994,32 +1002,42 @@ class SpotifyCommand(IJarvisMusicCommand):
 
         if intent == "strong":
             hit, err = self._call_with_refresh(
-                lambda c: c.find_user_playlist(cleaned_query, allow_substring=True),
+                lambda c: c.find_user_playlist(
+                    cleaned_query, allow_substring=True, no_explicit=no_explicit,
+                ),
             )
             if not err and hit is None:
+                what: str = "an explicit-free playlist" if no_explicit else "a playlist"
                 return CommandResponse.error_response(
                     error_details=(
-                        f"I couldn't find a playlist matching '{cleaned_query}' "
+                        f"I couldn't find {what} matching '{cleaned_query}' "
                         f"in your Spotify library."
                     ),
                     context_data={"error": "no_playlist_match", "query": cleaned_query},
                 )
         elif intent == "soft":
             hit, err = self._call_with_refresh(
-                lambda c: c.find_user_playlist(cleaned_query, allow_substring=True),
+                lambda c: c.find_user_playlist(
+                    cleaned_query, allow_substring=True, no_explicit=no_explicit,
+                ),
             )
             if not err and hit is None:
                 # No playlist for "play my X" — fall through to catalog search
                 # with the original phrase so e.g. "play my Beatles" still
                 # finds the artist.
-                hit, err = self._call_with_refresh(lambda c: c.search(query))
+                hit, err = self._call_with_refresh(lambda c: c.search(query, no_explicit=no_explicit))
         else:
-            hit, err = self._call_with_refresh(lambda c: c.search(query))
+            hit, err = self._call_with_refresh(lambda c: c.search(query, no_explicit=no_explicit))
 
         if err:
             return CommandResponse.error_response(
                 error_details=f"Spotify search failed: {err}",
                 context_data={"error": "search_failed", "query": query},
+            )
+        if hit is None and no_explicit:
+            return CommandResponse.error_response(
+                error_details=f"I couldn't find anything without explicit lyrics on Spotify for '{query}'.",
+                context_data={"error": "no_clean_results", "query": query},
             )
         if hit is None:
             return CommandResponse.error_response(

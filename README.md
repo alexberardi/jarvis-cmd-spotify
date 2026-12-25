@@ -25,6 +25,10 @@ node, playback automatically routes to it (via PulseAudio's `PULSE_SINK`).
 | "Repeat this song" / "Turn off repeat" | Repeat one / off |
 | "What's playing?" | Reads the current track |
 
+### Child content filter
+
+When the request comes from a user whose content filter is `no_explicit`, play skips explicit tracks, skips artists (an artist plays every track, so it can't be filtered), and plays an album or playlist only when none of its tracks is explicit (if Spotify won't list them, or there are more than 250 album / 500 playlist tracks, it is skipped). Spotify's search has no server-side explicit filter, so this is done in the package. A bare "play" (resume) asks what to play instead, since the last context may be an adult's.
+
 ## Setup
 
 **As a speaker, nothing to set up.** Install the package and the node shows
