@@ -68,7 +68,7 @@ display_name: Spotify
 author:
   github: alexberardi
 github_url: https://github.com/alexberardi/jarvis-cmd-spotify
-version: 2.4.0
+version: 2.5.0
 min_jarvis_version: 0.9.0
 license: Apache-2.0
 categories:
@@ -91,6 +91,8 @@ setup_guide: |
   Installed as it is, this package makes the node a **Spotify Connect speaker**. Open the Spotify app on a phone on the same Wi-Fi, tap the **Devices** icon and pick **Jarvis** (or the **Device Name** you set below). Music plays on the node, and you control it from the Spotify app. You need **Spotify Premium**; nothing else.
 
   With no setup, Jarvis can still pause, skip, go back, change the volume, shuffle, repeat and say what's playing. To ask Jarvis to play something by name ("play Radiohead"), do the steps below once.
+
+  Each person who signed in to Spotify in Jarvis hears their own account when they ask by voice to play something; the speaker goes back to the phone pairing once their music stops.
 
   ## Voice search (about 5 minutes)
 
