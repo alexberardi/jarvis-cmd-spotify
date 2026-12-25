@@ -815,13 +815,14 @@ class SpotifyCommand(IJarvisMusicCommand):
         except ImportError:  # SDK < 0.36
             return None
         info: dict[str, str] | None = get_access_token_info("spotify")
-        return info if info and info.get("token") else None
+        # no account would share one username cache entry across people
+        return info if info and info.get("token") and info.get("account") else None
 
     def _person_username(self, info: dict[str, str]) -> str:
         """Their Spotify username (go-librespot logs in with it), from /me once per person."""
         from spotify_shared.web_client import SpotifyClient
 
-        account: str = str(info.get("account"))
+        account: str = info["account"]
         if account not in self._person_ids:
             self._person_ids[account] = SpotifyClient(access_token=info["token"]).me()["id"]
         return self._person_ids[account]

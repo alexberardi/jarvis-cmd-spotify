@@ -114,6 +114,17 @@ def test_bad_person_token_is_an_error_not_a_crash(
     daemon[0].assert_not_called()
 
 
+def test_token_without_account_takes_the_household_path(
+    cmd: SpotifyCommand, daemon: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _info(monkeypatch, {"token": TOKEN})
+    use_token, use_zeroconf = daemon
+    resp = _play(cmd)
+    assert resp.context_data["error"] == "not_authenticated"
+    use_token.assert_not_called()
+    use_zeroconf.assert_called_once_with("Jarvis")
+
+
 @pytest.mark.parametrize("action", ["pause", "stop", "skip", "previous", "now_playing"])
 def test_other_actions_never_ask_for_a_token(
     cmd: SpotifyCommand, monkeypatch: pytest.MonkeyPatch, action: str,
@@ -174,6 +185,36 @@ def test_use_token_runs_in_its_own_dir_and_zeroconf_comes_back(home: Path) -> No
 def test_use_token_refuses_odd_usernames(home: Path, username: str) -> None:
     with pytest.raises(ValueError):
         glm.use_token(username, TOKEN, "Jarvis")
+
+
+@pytest.mark.parametrize("token", ["", "a\nserver:", "a: b", "a b", "a#b"])
+def test_use_token_refuses_odd_tokens(home: Path, token: str) -> None:
+    with pytest.raises(ValueError):
+        glm.use_token("spotty7", token, "Jarvis")
+    assert not (home / "accounts" / "spotty7" / "config.yml").exists()
+
+
+def test_each_switch_logs_in_with_the_fresh_token(home: Path) -> None:
+    saved = home / "accounts" / "spotty7" / "state.json"
+    saved.parent.mkdir(parents=True)
+    saved.write_text(json.dumps({"credentials": {"username": "spotty7", "data": "stale"}}))
+    glm.use_token("spotty7", TOKEN, "Jarvis")
+    assert not saved.exists()  # go-librespot would prefer it over the token
+    saved.write_text("{}")  # the daemon saves it again
+    glm.use_token("spotty7", TOKEN, "Jarvis")
+    assert saved.exists()  # same person, no restart: kept
+    assert (saved.parent / "config.yml").stat().st_mode & 0o077 == 0
+
+
+def test_leaving_a_person_session_wipes_their_credentials(home: Path) -> None:
+    pairing = home / "go-librespot" / "state.json"
+    glm.start("Jarvis")
+    pairing.write_text(json.dumps({"credentials": {"username": "household", "data": "blob"}}))
+    glm.use_token("spotty7", TOKEN, "Jarvis")
+    (home / "accounts" / "spotty7" / "state.json").write_text('{"credentials": {"data": "x"}}')
+    glm.use_zeroconf("Jarvis")
+    assert not (home / "accounts" / "spotty7").exists()
+    assert json.loads(pairing.read_text())["credentials"]["data"] == "blob"
 
 
 def test_keepalive_restores_zeroconf_only_when_idle(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:

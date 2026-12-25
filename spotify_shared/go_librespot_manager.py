@@ -341,7 +341,10 @@ def _write_config(device_name: str, account: str | None = None, token: str = "")
         f"  address: {API_HOST}\n"
         f"  port: {API_PORT}\n"
     )
-    (cfg_dir / "config.yml").write_text(yaml)
+    cfg_path: Path = cfg_dir / "config.yml"
+    cfg_path.touch(mode=0o600)
+    cfg_path.chmod(0o600)  # a person's config holds their access token
+    cfg_path.write_text(yaml)
     return cfg_dir
 
 
@@ -413,17 +416,25 @@ def use_token(username: str, token: str, device_name: str) -> int:
     """Play as ``username`` (their Spotify id) with their access token; restarts only on a change."""
     if not re.fullmatch(r"[A-Za-z0-9._-]+", username) or username.strip(".") == "":
         raise ValueError(f"unexpected Spotify username: {username!r}")
+    if not re.fullmatch(r"[A-Za-z0-9._~+/=-]+", token):  # goes into the YAML unquoted
+        raise ValueError("unexpected Spotify token")
     pid: int | None = _read_pid()
     if pid is not None and _process_alive(pid) and current_account() == username:
         return pid
     stop()
+    # go-librespot logs in with saved credentials over the token: drop them so a
+    # revoked or stale one never wins over the token jarvisd just gave.
+    (_account_dir(username) / "state.json").unlink(missing_ok=True)
     return start(device_name, account=username, token=token)
 
 
 def use_zeroconf(device_name: str) -> int:
     """Back to the zeroconf pairing (the home's session, castable from phones)."""
-    if current_account() is not None:
+    account: str | None = current_account()
+    if account is not None:
         stop()
+        # their saved credential and access token stay on the node no longer than the session
+        shutil.rmtree(_account_dir(account), ignore_errors=True)
     return start(device_name)
 
 
