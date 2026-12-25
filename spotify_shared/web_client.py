@@ -187,6 +187,10 @@ class SearchHit:
 _SONG_BY_ARTIST_RE = re.compile(r"\s+by\s+", re.IGNORECASE)
 
 
+def _drop_explicit(tracks: list[dict[str, Any]], no_explicit: bool) -> list[dict[str, Any]]:
+    return [t for t in tracks if not t.get("explicit")] if no_explicit else tracks
+
+
 def _split_song_by_artist(query: str) -> tuple[str, str]:
     """Split a ``"{song} by {artist}"`` phrase into ``(song, artist)``.
 
@@ -352,6 +356,54 @@ class SpotifyClient:
 
     def find_user_playlist(
         self, query: str, *, allow_substring: bool = False,
+        no_explicit: bool = False,
+    ) -> SearchHit | None:
+        """Match a query against the user's playlists; with ``no_explicit``,
+        drop the match when any of its tracks is explicit."""
+        hit = self._match_user_playlist(query, allow_substring=allow_substring)
+        if hit is not None and no_explicit and not self._context_is_clean(hit.uri):
+            return None
+        return hit
+
+    # Pages checked per album/playlist before giving up as "not clean".
+    _CLEAN_CHECK_MAX_PAGES = 5
+
+    def _context_is_clean(self, uri: str) -> bool:
+        """True when no track of an album/playlist URI is explicit.
+
+        Fails closed: an API error, an unknown kind, or a context longer
+        than the page cap counts as not clean.
+        """
+        kind, cid = uri.split(":")[-2:]
+        path, page = {
+            "album": (f"/albums/{cid}/tracks", 50),
+            "playlist": (f"/playlists/{cid}/items", 100),
+        }.get(kind, ("", 0))
+        if not path:
+            return False
+        for n in range(self._CLEAN_CHECK_MAX_PAGES):
+            try:
+                data = self._request(
+                    "GET", path, params={"limit": page, "offset": n * page},
+                )
+            except SpotifyAPIError as e:
+                logger.info("Explicit check failed; treating as not clean", uri=uri, error=str(e))
+                return False
+            if not isinstance(data, dict):
+                return False
+            for it in data.get("items") or []:
+                # Playlist entries wrap the track ("item", formerly "track");
+                # album entries are the track itself.
+                track = (it or {}).get("item") or (it or {}).get("track") or it or {}
+                if track.get("explicit"):
+                    return False
+            if not data.get("next"):
+                return True
+        # shortcut: contexts over 250/500 tracks are refused, page further if kids miss big playlists
+        return False
+
+    def _match_user_playlist(
+        self, query: str, *, allow_substring: bool = False,
     ) -> SearchHit | None:
         """Match a query against the user's own playlists by name.
 
@@ -391,6 +443,7 @@ class SpotifyClient:
 
     def _search_track_by_artist(
         self, song: str, artist: str, *, limit: int = 5,
+        no_explicit: bool = False,
     ) -> SearchHit | None:
         """Resolve a specific track via Spotify ``track:``/``artist:`` filters.
 
@@ -410,7 +463,7 @@ class SpotifyClient:
         )
         if not isinstance(data, dict):
             return None
-        tracks = (data.get("tracks") or {}).get("items") or []
+        tracks = _drop_explicit((data.get("tracks") or {}).get("items") or [], no_explicit)
         if not tracks:
             return None
         top = tracks[0]
@@ -423,7 +476,9 @@ class SpotifyClient:
             label = f"{label} by {artist_name}"
         return SearchHit(uri=top["uri"], kind="track", display=label)
 
-    def search(self, query: str, *, limit: int = 5) -> SearchHit | None:
+    def search(
+        self, query: str, *, limit: int = 5, no_explicit: bool = False,
+    ) -> SearchHit | None:
         """Search the Spotify catalog and return the best hit.
 
         Resolution order:
@@ -442,6 +497,11 @@ class SpotifyClient:
           4. Album (catalog)
           5. User's own playlist by prefix match (last-resort fallback)
 
+        ``no_explicit`` (child content filter) skips explicit tracks, skips
+        artists (an artist play can't be filtered), and skips albums and
+        playlists holding any explicit track. Spotify's search has no
+        server-side explicit filter.
+
         Public/editorial playlists are intentionally not searched — they
         were noisy and rarely what the user wanted.
         """
@@ -455,7 +515,7 @@ class SpotifyClient:
         song, artist = _split_song_by_artist(query)
         if song and artist:
             track_hit: SearchHit | None = self._search_track_by_artist(
-                song, artist, limit=limit,
+                song, artist, limit=limit, no_explicit=no_explicit,
             )
             if track_hit is not None:
                 return track_hit
@@ -463,7 +523,7 @@ class SpotifyClient:
         # Step 1: multi-word playlist promotion (exact / prefix / fuzzy).
         if len(q_low.split()) >= 2:
             playlist_hit: SearchHit | None = self.find_user_playlist(
-                query, allow_substring=True,
+                query, allow_substring=True, no_explicit=no_explicit,
             )
             if playlist_hit is not None:
                 return playlist_hit
@@ -478,17 +538,17 @@ class SpotifyClient:
             },
         )
         if not isinstance(data, dict):
-            return self.find_user_playlist(query)
+            return self.find_user_playlist(query, no_explicit=no_explicit)
 
         artists = (data.get("artists") or {}).get("items") or []
-        if artists:
+        if artists and not no_explicit:
             top = artists[0]
             return SearchHit(
                 uri=top["uri"], kind="artist",
                 display=top.get("name", "artist"),
             )
 
-        tracks = (data.get("tracks") or {}).get("items") or []
+        tracks = _drop_explicit((data.get("tracks") or {}).get("items") or [], no_explicit)
         if tracks:
             top = tracks[0]
             artist_name: str = ""
@@ -501,6 +561,9 @@ class SpotifyClient:
             return SearchHit(uri=top["uri"], kind="track", display=label)
 
         albums = (data.get("albums") or {}).get("items") or []
+        if no_explicit:
+            clean = next((a for a in albums if self._context_is_clean(a["uri"])), None)
+            albums = [clean] if clean else []
         if albums:
             top = albums[0]
             artist_name = ""
@@ -513,4 +576,4 @@ class SpotifyClient:
             return SearchHit(uri=top["uri"], kind="album", display=label)
 
         # Step 5: prefix fallback.
-        return self.find_user_playlist(query)
+        return self.find_user_playlist(query, no_explicit=no_explicit)
