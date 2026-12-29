@@ -1,14 +1,15 @@
-"""Voice playback plays as whoever asked (#137).
+"""Voice playback plays as whoever asked (#137), with that person's node-local sign-in (#269).
 
-``get_access_token_info("spotify")`` gives the asking person's token and whose
-account it is: ``"home"`` (the household's) or their user id. A person's own
-account switches go-librespot to a ``spotify_token`` session; home and None keep
-the zeroconf-paired daemon, and None also keeps today's integration secrets.
+Each person signs in to Spotify on this computer's add-on page; the tokens are kept on the
+node in their own (``user``) scope, and the host's token refresh keeps them fresh. A person
+with a sign-in switches go-librespot to a ``spotify_token`` session as them; a person without
+one keeps the zeroconf-paired speaker and is told where to sign in to play by name.
 """
 from __future__ import annotations
 
 import json
 import logging
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -25,14 +26,32 @@ TOKEN = "BQ-person-secret-token"
 HIT = SearchHit(uri="spotify:track:1", kind="track", display="Song")
 
 
+class FakeStorage:
+    """JarvisStorage's secrets: ``user`` scope is per asking person, as the SDK resolves it."""
+
+    def __init__(self) -> None:
+        self.rows: dict[tuple[str, str, int | None], str] = {}
+
+    def _at(self, key: str, scope: str) -> tuple[str, str, int | None]:
+        return key, scope, jarvis_command_sdk.get_current_user_id() if scope == "user" else None
+
+    def get_secret(self, key: str, scope: str = "integration") -> str | None:
+        return self.rows.get(self._at(key, scope))
+
+    def set_secret(self, key: str, value: str, scope: str = "integration", value_type: str = "string") -> None:
+        self.rows[self._at(key, scope)] = value
+
+
 @pytest.fixture
-def cmd() -> SpotifyCommand:
+def cmd() -> Any:
     with patch("commands.spotify.command.JarvisStorage"):
         c = SpotifyCommand()
-    c._storage.get_secret.return_value = None  # no integration secrets
+    c._storage = FakeStorage()
+    c._storage.rows[("SPOTIFY_CLIENT_ID", "integration", None)] = "cid"
     c._make_local_client = MagicMock()  # type: ignore[method-assign]
     c._wait_for_ready = MagicMock(return_value=True)  # type: ignore[method-assign]
-    return c
+    yield c
+    jarvis_command_sdk.set_current_user_id(None)
 
 
 @pytest.fixture
@@ -42,10 +61,9 @@ def daemon() -> Any:
         yield use_token, use_zeroconf
 
 
-def _info(monkeypatch: pytest.MonkeyPatch, info: dict[str, str] | None) -> MagicMock:
-    fake = MagicMock(return_value=info)
-    monkeypatch.setattr(jarvis_command_sdk, "get_access_token_info", fake)
-    return fake
+def _sign_in(cmd: Any, user_id: int, access: str, refresh: str = "R", expires_in: str = "3600") -> None:
+    jarvis_command_sdk.set_current_user_id(user_id)
+    cmd.store_auth_values({"access_token": access, "refresh_token": refresh, "expires_in": expires_in})
 
 
 def _client(me: dict[str, str] | None = None) -> MagicMock:
@@ -59,79 +77,128 @@ def _play(cmd: SpotifyCommand) -> Any:
     return cmd.run(MagicMock(voice_command="play song", content_filter=None), action="play", query="song")
 
 
-def test_no_person_token_keeps_todays_path(cmd: SpotifyCommand, daemon: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    _info(monkeypatch, None)
+def test_token_secrets_are_declared_per_user(cmd: Any) -> None:
+    # the host's token refresh and the add-on page's "signed in" read the refresh token's declared scope
+    scopes = {s.key: s.scope for s in cmd.required_secrets}
+    assert scopes["SPOTIFY_ACCESS_TOKEN"] == "user"
+    assert scopes["SPOTIFY_REFRESH_TOKEN"] == "user"
+    assert scopes["SPOTIFY_CLIENT_ID"] == "integration"  # household, set by an admin
+    assert scopes["SPOTIFY_DEVICE_NAME"] == "integration"
+
+
+def test_sign_in_is_stored_in_the_persons_scope(cmd: Any) -> None:
+    _sign_in(cmd, 7, TOKEN)
+    rows = cmd._storage.rows
+    assert rows[("SPOTIFY_ACCESS_TOKEN", "user", 7)] == TOKEN
+    assert rows[("SPOTIFY_REFRESH_TOKEN", "user", 7)] == "R"
+    exp = datetime.fromisoformat(rows[("TOKEN_EXPIRES_AT_SPOTIFY", "user", 7)])  # the host's refresh reads it
+    assert timedelta(minutes=59) < exp - datetime.now(timezone.utc) <= timedelta(hours=1)
+    assert all(scope == "user" for key, scope, _ in rows if key != "SPOTIFY_CLIENT_ID")
+
+
+def test_no_sign_in_says_where_to_sign_in(cmd: Any, daemon: Any) -> None:
+    jarvis_command_sdk.set_current_user_id(8)
     use_token, use_zeroconf = daemon
     resp = _play(cmd)
-    assert resp.context_data["error"] == "not_authenticated"  # integration secrets still gate it
+    assert not resp.success
+    assert resp.context_data["error"] == "not_authenticated"
+    assert "sign in to Spotify on this computer's add-on page" in resp.error_details
     use_token.assert_not_called()
-    use_zeroconf.assert_called_once_with("Jarvis")
+    use_zeroconf.assert_called_once_with("Jarvis")  # still a speaker with no setup
 
 
-def test_home_account_plays_with_the_home_token_on_zeroconf(
-    cmd: SpotifyCommand, daemon: Any, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _info(monkeypatch, {"token": TOKEN, "account": "home"})
-    use_token, use_zeroconf = daemon
-    client = _client()
-    with patch("spotify_shared.web_client.SpotifyClient", return_value=client) as make:
+def test_household_token_does_not_serve_someone_without_a_sign_in(cmd: Any, daemon: Any) -> None:
+    cmd._storage.rows[("SPOTIFY_ACCESS_TOKEN", "integration", None)] = "old-household"
+    cmd._storage.rows[("SPOTIFY_REFRESH_TOKEN", "integration", None)] = "old-refresh"
+    jarvis_command_sdk.set_current_user_id(8)
+    with patch("spotify_shared.web_client.SpotifyClient") as make:
         resp = _play(cmd)
-    assert resp.success, resp.error_details
-    make.assert_called_with(access_token=TOKEN)
-    use_token.assert_not_called()
-    use_zeroconf.assert_called_once_with("Jarvis")
-    client.me.assert_not_called()
+    assert resp.context_data["error"] == "not_authenticated"
+    make.assert_not_called()
 
 
-def test_persons_account_switches_the_daemon_once(
-    cmd: SpotifyCommand, daemon: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
-) -> None:
-    _info(monkeypatch, {"token": TOKEN, "account": "7"})
+def test_no_asking_user_has_no_token(cmd: Any, daemon: Any) -> None:
+    _sign_in(cmd, 7, TOKEN)
+    jarvis_command_sdk.set_current_user_id(None)
+    assert _play(cmd).context_data["error"] == "not_authenticated"
+
+
+def test_resume_without_a_sign_in_still_plays(cmd: Any, daemon: Any) -> None:
+    jarvis_command_sdk.set_current_user_id(8)
+    resp = cmd.run(MagicMock(voice_command="play spotify", content_filter=None), action="play")
+    assert resp.success
+    daemon[1].assert_called_once_with("Jarvis")
+
+
+def test_each_person_plays_as_themselves(cmd: Any, daemon: Any, caplog: pytest.LogCaptureFixture) -> None:
+    _sign_in(cmd, 7, TOKEN)
+    _sign_in(cmd, 8, "BQ-other")
     use_token, use_zeroconf = daemon
-    client = _client()
     caplog.set_level(logging.DEBUG)
-    with patch("spotify_shared.web_client.SpotifyClient", return_value=client) as make:
+    clients = {TOKEN: _client({"id": "spotty7"}), "BQ-other": _client({"id": "spotty8"})}
+    with patch("spotify_shared.web_client.SpotifyClient", side_effect=lambda access_token: clients[access_token]):
+        jarvis_command_sdk.set_current_user_id(7)
         assert _play(cmd).success
         assert _play(cmd).success
-    make.assert_called_with(access_token=TOKEN)
-    client.me.assert_called_once()  # the username is looked up once per person
-    assert use_token.call_args_list[0].args == ("spotty7", TOKEN, "Jarvis")
+        jarvis_command_sdk.set_current_user_id(8)
+        assert _play(cmd).success
+    assert [c.args for c in use_token.call_args_list] == [
+        ("spotty7", TOKEN, "Jarvis"), ("spotty7", TOKEN, "Jarvis"), ("spotty8", "BQ-other", "Jarvis"),
+    ]
+    clients[TOKEN].me.assert_called_once()  # the username is looked up once per person
+    clients[TOKEN].search.assert_called()
+    clients["BQ-other"].search.assert_called_once()
     use_zeroconf.assert_not_called()
     assert TOKEN not in caplog.text
 
 
-def test_bad_person_token_is_an_error_not_a_crash(
-    cmd: SpotifyCommand, daemon: Any, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_expired_token_is_refreshed_before_playing(cmd: Any, daemon: Any) -> None:
+    _sign_in(cmd, 7, "BQ-stale", expires_in="30")
+    fresh = {"access_token": TOKEN, "refresh_token": "R2", "expires_in": 3600}
+    with patch("spotify_shared.auth.refresh_access_token", return_value=fresh) as refresh, \
+         patch("spotify_shared.web_client.SpotifyClient", return_value=_client()):
+        assert _play(cmd).success
+    refresh.assert_called_once_with(client_id="cid", refresh_token="R")
+    assert daemon[0].call_args.args == ("spotty7", TOKEN, "Jarvis")
+    rows = cmd._storage.rows
+    assert rows[("SPOTIFY_ACCESS_TOKEN", "user", 7)] == TOKEN
+    assert rows[("SPOTIFY_REFRESH_TOKEN", "user", 7)] == "R2"
+    assert datetime.fromisoformat(rows[("TOKEN_EXPIRES_AT_SPOTIFY", "user", 7)]) > datetime.now(timezone.utc) + timedelta(minutes=59)
+
+
+def test_401_on_search_refreshes_in_the_persons_scope(cmd: Any, daemon: Any) -> None:
     from spotify_shared.web_client import SpotifyAuthError
-    _info(monkeypatch, {"token": TOKEN, "account": "7"})
+    _sign_in(cmd, 7, "BQ-revoked")
+    old, new = _client(), _client()
+    old.search.side_effect = SpotifyAuthError("401")
+    fresh = {"access_token": TOKEN, "expires_in": 3600}
+    with patch("spotify_shared.auth.refresh_access_token", return_value=fresh), \
+         patch("spotify_shared.web_client.SpotifyClient", side_effect=lambda access_token: old if access_token == "BQ-revoked" else new):
+        assert _play(cmd).success
+    new.search.assert_called_once()
+    assert cmd._storage.rows[("SPOTIFY_ACCESS_TOKEN", "user", 7)] == TOKEN
+    assert ("SPOTIFY_ACCESS_TOKEN", "integration", None) not in cmd._storage.rows
+
+
+def test_bad_person_token_is_an_error_not_a_crash(cmd: Any, daemon: Any) -> None:
+    from spotify_shared.web_client import SpotifyAuthError
+    _sign_in(cmd, 7, TOKEN)
     client = _client()
     client.me.side_effect = SpotifyAuthError("401")
     with patch("spotify_shared.web_client.SpotifyClient", return_value=client):
         resp = _play(cmd)
     assert not resp.success
     assert resp.context_data["error"] == "person_auth_failed"
+    assert "add-on page" in resp.error_details
     daemon[0].assert_not_called()
 
 
-def test_token_without_account_takes_the_household_path(
-    cmd: SpotifyCommand, daemon: Any, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _info(monkeypatch, {"token": TOKEN})
-    use_token, use_zeroconf = daemon
-    resp = _play(cmd)
-    assert resp.context_data["error"] == "not_authenticated"
-    use_token.assert_not_called()
-    use_zeroconf.assert_called_once_with("Jarvis")
-
-
 @pytest.mark.parametrize("action", ["pause", "stop", "skip", "previous", "now_playing"])
-def test_other_actions_never_ask_for_a_token(
-    cmd: SpotifyCommand, monkeypatch: pytest.MonkeyPatch, action: str,
-) -> None:
-    fake = _info(monkeypatch, {"token": TOKEN, "account": "7"})
+def test_other_actions_never_ask_for_a_token(cmd: Any, action: str) -> None:
+    cmd._person_token = MagicMock()  # type: ignore[method-assign]
     cmd.run(MagicMock(), action=action)
-    fake.assert_not_called()
+    cmd._person_token.assert_not_called()
+
 
 
 # ── go-librespot manager ────────────────────────────────────────────────
