@@ -93,7 +93,7 @@ def test_play_by_name_without_sign_in_explains_setup(cmd: SpotifyCommand) -> Non
 
     assert result.success is False
     assert result.context_data["error"] == "not_authenticated"
-    assert "Client ID" in result.error_details
+    assert "add-on page" in result.error_details
 
 
 def test_resume_without_sign_in_uses_the_daemon(cmd: SpotifyCommand) -> None:

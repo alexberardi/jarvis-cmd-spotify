@@ -20,7 +20,7 @@ import re
 import sys
 import time
 from pathlib import Path
-from time import time as _now
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 # Belt + suspenders: ensure our lib dir is on sys.path so the lazy imports
@@ -63,6 +63,7 @@ from jarvis_command_sdk import (
     JarvisParameter,
     JarvisSecret,
     JarvisStorage,
+    get_current_user_id,
     PreRouteResult,
     RequestInformation,
 )
@@ -82,7 +83,7 @@ Installed as it is, this package makes the node a **Spotify Connect speaker**. O
 
 With no setup, Jarvis can still pause, skip, go back, change the volume, shuffle, repeat and say what's playing. To ask Jarvis to play something by name ("play Radiohead"), do the steps below once.
 
-Each person who signed in to Spotify in Jarvis hears their own account when they ask by voice to play something; the speaker goes back to the phone pairing once their music stops.
+Each person who signed in to Spotify on this computer's add-on page hears their own account when they ask by voice to play something; the speaker goes back to the phone pairing once their music stops.
 
 ## Voice search (about 5 minutes)
 
@@ -99,11 +100,7 @@ Each person who signed in to Spotify in Jarvis hears their own account when they
    - **App name** — anything you like (e.g. `Jarvis`).
    - **App description** — anything (e.g. `Personal voice assistant`).
    - **Website** — leave blank.
-   - **Redirect URI** — paste this **exactly** and click the **Add** button so it appears in the list below the field:
-     ```
-     https://relay.jarvisautomation.io/oauth/bounce
-     ```
-     This is the Jarvis OAuth bounce endpoint. It catches Spotify's response and forwards the token back to your phone so you never have to host anything yourself.
+   - **Redirect URI** — copy the one shown beside **Spotify Client ID** on this computer's add-on page (it is your Jarvis address followed by `/addon-sign-in`), paste it **exactly** and click the **Add** button so it appears in the list below the field.
    - **Which API/SDKs are you planning to use?** — tick **Web API**. You can leave the others unchecked.
    - Accept Spotify's developer terms.
 4. Click **Save**.
@@ -115,13 +112,13 @@ Each person who signed in to Spotify in Jarvis hears their own account when they
 3. Tap the copy icon next to Client ID.
 4. Back in Jarvis, tap **Spotify Client ID** above and paste it in.
 
-## Step 3 — Sign in to Spotify from Jarvis
+## Step 3 — Each person signs in on this computer's add-on page
 
-1. Tap **Authenticate with Spotify** at the bottom of this screen.
-2. Sign in with your Spotify account (the Premium one).
-3. Approve the requested permissions.
-4. You'll briefly bounce through `relay.jarvisautomation.io` — that's the same URL you registered in Step 1, and it's how the access token gets back to your phone.
-5. The window closes and the **Access Token** / **Refresh Token** fields above fill in automatically. Tokens refresh in the background indefinitely — you only do this once.
+1. Open this computer's Spotify add-on page in Jarvis and click **Sign in** for Spotify.
+2. Sign in with your Spotify account (the Premium one) and approve the requested permissions.
+3. You come back to the add-on page, signed in. Your tokens stay on this computer, sealed to it, and refresh in the background; nobody else in the home plays as you.
+
+Everyone who wants to play by name as themselves does this once, on each computer they ask.
 
 ## Step 4 — Pair the node with your Spotify account (one-time)
 
@@ -149,11 +146,7 @@ By default the node advertises itself as **Jarvis** in your Spotify Devices list
 
 ### "To play something by name..." when you ask for music
 
-Playing by name needs the voice search setup above. If you've done it, tap **Authenticate with Spotify** again. If the OAuth page errors out (`INVALID_CLIENT: Invalid redirect URI`), the redirect URI in your Spotify dashboard doesn't match. It must be exactly:
-```
-https://relay.jarvisautomation.io/oauth/bounce
-```
-No trailing slash, no `http://`, no extra characters.
+Playing by name needs the voice search setup above, and the person asking must have signed in on this computer's add-on page (Step 3). If Spotify's page errors out (`INVALID_CLIENT: Invalid redirect URI`), the redirect URI in your Spotify dashboard doesn't match the one the add-on page shows. Copy it again exactly: no trailing slash, no extra characters.
 
 ### "Open Spotify on your phone... and select Jarvis"
 
@@ -165,7 +158,7 @@ Spotify's playback control APIs are Premium-only. Free accounts can search the c
 
 ### You revoked Jarvis from your Spotify account and now playback fails
 
-Tap **Authenticate with Spotify** again to issue a fresh token.
+Sign in to Spotify again on this computer's add-on page.
 
 ### Voice command finds the wrong thing
 
@@ -200,6 +193,9 @@ _REPEAT_MAP: dict[str, str] = {
 # only on a cold-start or a daemon restart after BT routing changed.
 _READY_TIMEOUT_SECONDS: float = 12.0
 _READY_POLL_SECONDS: float = 0.5
+
+# jarvisd's token refresh reads and writes the expiry here (ISO time, the person's scope), so the package does too.
+_EXPIRES_KEY: str = "TOKEN_EXPIRES_AT_SPOTIFY"
 
 
 def _detect_playlist_intent(voice_command: str, query: str) -> tuple[str, str]:
@@ -434,24 +430,17 @@ class SpotifyCommand(IJarvisMusicCommand):
             ),
             JarvisSecret(
                 "SPOTIFY_ACCESS_TOKEN",
-                "OAuth access token (managed automatically)",
-                "integration", "string",
+                "This person's OAuth access token, from the add-on page's sign-in (managed automatically)",
+                "user", "string",
                 is_sensitive=True, required=False,
                 friendly_name="Access Token",
             ),
             JarvisSecret(
                 "SPOTIFY_REFRESH_TOKEN",
-                "OAuth refresh token (managed automatically)",
-                "integration", "string",
+                "This person's OAuth refresh token (managed automatically)",
+                "user", "string",
                 is_sensitive=True, required=False,
                 friendly_name="Refresh Token",
-            ),
-            JarvisSecret(
-                "SPOTIFY_TOKEN_EXPIRES_AT",
-                "Epoch seconds when SPOTIFY_ACCESS_TOKEN expires (managed automatically)",
-                "integration", "string",
-                is_sensitive=False, required=False,
-                friendly_name="Token Expires At",
             ),
             JarvisSecret(
                 "SPOTIFY_DEVICE_NAME",
@@ -459,13 +448,6 @@ class SpotifyCommand(IJarvisMusicCommand):
                 "integration", "string",
                 is_sensitive=False, required=False,
                 friendly_name="Device Name",
-            ),
-            JarvisSecret(
-                "SPOTIFY_USER_ID",
-                "Spotify user ID (fetched automatically after first auth)",
-                "integration", "string",
-                is_sensitive=False, required=False,
-                friendly_name="Spotify User ID",
             ),
         ]
 
@@ -505,20 +487,16 @@ class SpotifyCommand(IJarvisMusicCommand):
         if "access_token" in values:
             self._storage.set_secret(
                 "SPOTIFY_ACCESS_TOKEN", values["access_token"],
-                scope="integration",
+                scope="user",
             )
         if "refresh_token" in values:
             self._storage.set_secret(
                 "SPOTIFY_REFRESH_TOKEN", values["refresh_token"],
-                scope="integration",
+                scope="user",
             )
         if "expires_in" in values:
             try:
-                expires_at: int = int(_now()) + int(values["expires_in"])
-                self._storage.set_secret(
-                    "SPOTIFY_TOKEN_EXPIRES_AT", str(expires_at),
-                    scope="integration",
-                )
+                self._store_expiry(int(values["expires_in"]))
             except (TypeError, ValueError):
                 logger.warning(
                     "Spotify auth payload had non-numeric expires_in",
@@ -756,10 +734,25 @@ class SpotifyCommand(IJarvisMusicCommand):
         return self._storage.get_secret("SPOTIFY_CLIENT_ID", scope="integration")
 
     def _access_token(self) -> str | None:
-        return self._storage.get_secret("SPOTIFY_ACCESS_TOKEN", scope="integration")
+        return self._storage.get_secret("SPOTIFY_ACCESS_TOKEN", scope="user")
 
     def _refresh_token(self) -> str | None:
-        return self._storage.get_secret("SPOTIFY_REFRESH_TOKEN", scope="integration")
+        return self._storage.get_secret("SPOTIFY_REFRESH_TOKEN", scope="user")
+
+    def _store_expiry(self, expires_in: int) -> None:
+        expires_at: datetime = datetime.now(timezone.utc) + timedelta(seconds=expires_in)
+        self._storage.set_secret(_EXPIRES_KEY, expires_at.isoformat(), scope="user")
+
+    def _token_expiring(self) -> bool:
+        """True when the asking person's token has under a minute left. Unknown: False (a 401 still refreshes)."""
+        raw: str | None = self._storage.get_secret(_EXPIRES_KEY, scope="user")
+        try:
+            expires_at: datetime = datetime.fromisoformat(raw) if raw else datetime.max.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return True
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        return expires_at - datetime.now(timezone.utc) < timedelta(seconds=60)
 
     def _refresh_and_persist_tokens(self) -> str | None:
         """Use the refresh_token to get a fresh access_token. Returns the new
@@ -778,45 +771,26 @@ class SpotifyCommand(IJarvisMusicCommand):
         new_access: str | None = data.get("access_token")
         if not new_access:
             return None
-        self._storage.set_secret("SPOTIFY_ACCESS_TOKEN", new_access, scope="integration")
+        self._storage.set_secret("SPOTIFY_ACCESS_TOKEN", new_access, scope="user")
         new_refresh: str | None = data.get("refresh_token")
         if new_refresh and new_refresh != refresh:
-            self._storage.set_secret("SPOTIFY_REFRESH_TOKEN", new_refresh, scope="integration")
+            self._storage.set_secret("SPOTIFY_REFRESH_TOKEN", new_refresh, scope="user")
         expires_in: Any = data.get("expires_in")
         if isinstance(expires_in, (int, float)):
-            expires_at: int = int(_now()) + int(expires_in)
-            self._storage.set_secret(
-                "SPOTIFY_TOKEN_EXPIRES_AT", str(expires_at),
-                scope="integration",
-            )
+            self._store_expiry(int(expires_in))
         return new_access
 
-    def _spotify_user_id(self) -> str | None:
-        """Return the Spotify user ID, fetching from /me on first call."""
-        cached: str | None = self._storage.get_secret("SPOTIFY_USER_ID", scope="integration")
-        if cached:
-            return cached
-        result, err = self._call_with_refresh(lambda c: c.me())
-        if err or not result:
-            return None
-        user_id: str = result.get("id", "")
-        if not user_id:
-            return None
-        self._storage.set_secret(
-            "SPOTIFY_USER_ID", user_id,
-            scope="integration", value_type="string",
-        )
-        return user_id
-
     def _person_token(self) -> dict[str, str] | None:
-        """``{"token", "account"}`` for whoever asked, or None (no sign-in, or an older SDK)."""
-        try:
-            from jarvis_command_sdk import get_access_token_info
-        except ImportError:  # SDK < 0.36
+        """``{"token", "account"}`` from the asking person's sign-in on this node, or None.
+
+        No household fallback: one person never plays as another."""
+        user_id: int | None = get_current_user_id()
+        if user_id is None:
             return None
-        info: dict[str, str] | None = get_access_token_info("spotify")
-        # no account would share one username cache entry across people
-        return info if info and info.get("token") and info.get("account") else None
+        token: str | None = self._access_token()
+        if not token or self._token_expiring():
+            token = self._refresh_and_persist_tokens() or token
+        return {"token": token, "account": str(user_id)} if token else None
 
     def _person_username(self, info: dict[str, str]) -> str:
         """Their Spotify username (go-librespot logs in with it), from /me once per person."""
@@ -830,11 +804,11 @@ class SpotifyCommand(IJarvisMusicCommand):
     def _ensure_daemon_running(self, info: dict[str, str] | None = None) -> None:
         """Start go-librespot as whoever asked. First call downloads the binary.
 
-        A person's own token (``info``, account not "home") switches the daemon
-        to their account; otherwise it runs the zeroconf pairing — the user
+        A person's own token (``info``) switches the daemon to their account;
+        otherwise it runs the zeroconf pairing — the user
         selects this node in their phone's Spotify app once."""
         from spotify_shared import go_librespot_manager
-        if info is None or info.get("account") == "home":
+        if info is None:
             go_librespot_manager.use_zeroconf(self._device_name())
         else:
             go_librespot_manager.use_token(self._person_username(info), info["token"], self._device_name())
@@ -877,17 +851,6 @@ class SpotifyCommand(IJarvisMusicCommand):
             if not token:
                 return None
         return SpotifyClient(access_token=token)
-
-    def _call_with_token(self, token: str, fn: Any) -> tuple[Any, str | None]:
-        """Run a closure with a token from jarvisd, which refreshes it itself."""
-        from spotify_shared.web_client import SpotifyAuthError, SpotifyAPIError, SpotifyClient
-
-        try:
-            return fn(SpotifyClient(access_token=token)), None
-        except SpotifyAuthError:
-            return None, "auth_failed"
-        except SpotifyAPIError as e:
-            return None, f"api_error: {e}"
 
     def _call_with_refresh(self, fn: Any) -> tuple[Any, str | None]:
         """Run a closure against the Web API, refreshing the token once on 401."""
@@ -961,7 +924,7 @@ class SpotifyCommand(IJarvisMusicCommand):
         # Child content filter (#99). getattr: older SDKs lack the field.
         no_explicit: bool = getattr(request_info, "content_filter", None) == "no_explicit"
         from spotify_shared.web_client import SpotifyAPIError, SpotifyAuthError
-        # Whoever asked: their own Spotify sign-in, the home's, or None (the integration secrets).
+        # Whoever asked: their own Spotify sign-in on this node, or None.
         info: dict[str, str] | None = self._person_token()
 
         try:
@@ -969,7 +932,7 @@ class SpotifyCommand(IJarvisMusicCommand):
         except (SpotifyAuthError, SpotifyAPIError, KeyError, ValueError) as e:
             logger.error("Spotify account switch failed", error=type(e).__name__)
             return CommandResponse.error_response(
-                error_details="I couldn't reach your Spotify account. Try signing in to Spotify again in Jarvis.",
+                error_details="I couldn't reach your Spotify account. Sign in to Spotify again on this computer's add-on page.",
                 context_data={"error": "person_auth_failed"},
             )
         except GoLibrespotMissingError as e:
@@ -1031,14 +994,11 @@ class SpotifyCommand(IJarvisMusicCommand):
         # coincidental catalog matches when the user explicitly asked for
         # one of their own playlists.
         call: Any = self._call_with_refresh
-        if info is not None:
-            call = lambda fn: self._call_with_token(info["token"], fn)  # noqa: E731
-        elif not self._access_token() and not self._refresh_token():
+        if info is None:
             return CommandResponse.error_response(
                 error_details=(
-                    "To play something by name, open the Spotify package's settings in Jarvis, "
-                    "add your Spotify Client ID and tap 'Authenticate with Spotify'. Until then, "
-                    "pick this speaker in the Spotify app."
+                    "To play something by name, sign in to Spotify on this computer's add-on page first. "
+                    "Until then, pick this speaker in the Spotify app."
                 ),
                 context_data={"error": "not_authenticated"},
             )

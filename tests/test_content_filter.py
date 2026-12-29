@@ -144,7 +144,7 @@ def test_playlist_check_fails_closed_on_api_error(client: SpotifyClient) -> None
 def cmd() -> SpotifyCommand:
     with patch("commands.spotify.command.JarvisStorage"):
         c = SpotifyCommand()
-    c._access_token = MagicMock(return_value="tok")  # type: ignore[method-assign]
+    c._person_token = MagicMock(return_value={"token": "tok", "account": "7"})  # type: ignore[method-assign]
     c._ensure_daemon_running = MagicMock()  # type: ignore[method-assign]
     c._make_local_client = MagicMock()  # type: ignore[method-assign]
     c._wait_for_ready = MagicMock(return_value=True)  # type: ignore[method-assign]

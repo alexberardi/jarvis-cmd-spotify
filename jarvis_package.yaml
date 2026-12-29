@@ -27,26 +27,20 @@ secrets:
   is_sensitive: false
   friendly_name: Spotify Client ID
 - key: SPOTIFY_ACCESS_TOKEN
-  scope: integration
+  scope: user
   value_type: string
   required: false
-  description: OAuth access token (managed automatically)
+  description: This person's OAuth access token, from the add-on page's sign-in (managed
+    automatically)
   is_sensitive: true
   friendly_name: Access Token
 - key: SPOTIFY_REFRESH_TOKEN
-  scope: integration
+  scope: user
   value_type: string
   required: false
-  description: OAuth refresh token (managed automatically)
+  description: This person's OAuth refresh token (managed automatically)
   is_sensitive: true
   friendly_name: Refresh Token
-- key: SPOTIFY_TOKEN_EXPIRES_AT
-  scope: integration
-  value_type: string
-  required: false
-  description: Epoch seconds when SPOTIFY_ACCESS_TOKEN expires (managed automatically)
-  is_sensitive: false
-  friendly_name: Token Expires At
 - key: SPOTIFY_DEVICE_NAME
   scope: integration
   value_type: string
@@ -55,20 +49,13 @@ secrets:
     Jarvis)'
   is_sensitive: false
   friendly_name: Device Name
-- key: SPOTIFY_USER_ID
-  scope: integration
-  value_type: string
-  required: false
-  description: Spotify user ID (fetched automatically after first auth)
-  is_sensitive: false
-  friendly_name: Spotify User ID
 packages:
 - name: httpx
 display_name: Spotify
 author:
   github: alexberardi
 github_url: https://github.com/alexberardi/jarvis-cmd-spotify
-version: 2.5.0
+version: 2.6.0
 min_jarvis_version: 0.9.0
 license: Apache-2.0
 categories:
@@ -82,8 +69,7 @@ components:
 - type: agent
   name: spotify_keepalive
   path: agents/spotify_keepalive/agent.py
-  description: 'Keeps go-librespot running so the Connect device "Jarvis" stays advertised
-    and refreshes OAuth tokens ahead of expiry'
+  description: Keeps go-librespot running so the Connect device "Jarvis" stays advertised
 
 setup_guide: |
   ## Use it as a speaker (no setup)
@@ -92,7 +78,7 @@ setup_guide: |
 
   With no setup, Jarvis can still pause, skip, go back, change the volume, shuffle, repeat and say what's playing. To ask Jarvis to play something by name ("play Radiohead"), do the steps below once.
 
-  Each person who signed in to Spotify in Jarvis hears their own account when they ask by voice to play something; the speaker goes back to the phone pairing once their music stops.
+  Each person who signed in to Spotify on this computer's add-on page hears their own account when they ask by voice to play something; the speaker goes back to the phone pairing once their music stops.
 
   ## Voice search (about 5 minutes)
 
@@ -109,11 +95,7 @@ setup_guide: |
      - **App name** — anything you like (e.g. `Jarvis`).
      - **App description** — anything (e.g. `Personal voice assistant`).
      - **Website** — leave blank.
-     - **Redirect URI** — paste this **exactly** and click the **Add** button so it appears in the list below the field:
-       ```
-       https://relay.jarvisautomation.io/oauth/bounce
-       ```
-       This is the Jarvis OAuth bounce endpoint. It catches Spotify's response and forwards the token back to your phone so you never have to host anything yourself.
+     - **Redirect URI** — copy the one shown beside **Spotify Client ID** on this computer's add-on page (it is your Jarvis address followed by `/addon-sign-in`), paste it **exactly** and click the **Add** button so it appears in the list below the field.
      - **Which API/SDKs are you planning to use?** — tick **Web API**. You can leave the others unchecked.
      - Accept Spotify's developer terms.
   4. Click **Save**.
@@ -125,13 +107,13 @@ setup_guide: |
   3. Tap the copy icon next to Client ID.
   4. Back in Jarvis, tap **Spotify Client ID** above and paste it in.
 
-  ## Step 3 — Sign in to Spotify from Jarvis
+  ## Step 3 — Each person signs in on this computer's add-on page
 
-  1. Tap **Authenticate with Spotify** at the bottom of this screen.
-  2. Sign in with your Spotify account (the Premium one).
-  3. Approve the requested permissions.
-  4. You'll briefly bounce through `relay.jarvisautomation.io` — that's the same URL you registered in Step 1, and it's how the access token gets back to your phone.
-  5. The window closes and the **Access Token** / **Refresh Token** fields above fill in automatically. Tokens refresh in the background indefinitely — you only do this once.
+  1. Open this computer's Spotify add-on page in Jarvis and click **Sign in** for Spotify.
+  2. Sign in with your Spotify account (the Premium one) and approve the requested permissions.
+  3. You come back to the add-on page, signed in. Your tokens stay on this computer, sealed to it, and refresh in the background; nobody else in the home plays as you.
+
+  Everyone who wants to play by name as themselves does this once, on each computer they ask.
 
   ## Step 4 — Pair the node with your Spotify account (one-time)
 
@@ -159,11 +141,7 @@ setup_guide: |
 
   ### "To play something by name..." when you ask for music
 
-  Playing by name needs the voice search setup above. If you've done it, tap **Authenticate with Spotify** again. If the OAuth page errors out (`INVALID_CLIENT: Invalid redirect URI`), the redirect URI in your Spotify dashboard doesn't match. It must be exactly:
-  ```
-  https://relay.jarvisautomation.io/oauth/bounce
-  ```
-  No trailing slash, no `http://`, no extra characters.
+  Playing by name needs the voice search setup above, and the person asking must have signed in on this computer's add-on page (Step 3). If Spotify's page errors out (`INVALID_CLIENT: Invalid redirect URI`), the redirect URI in your Spotify dashboard doesn't match the one the add-on page shows. Copy it again exactly: no trailing slash, no extra characters.
 
   ### "Open Spotify on your phone... and select Jarvis"
 
@@ -175,7 +153,7 @@ setup_guide: |
 
   ### You revoked Jarvis from your Spotify account and now playback fails
 
-  Tap **Authenticate with Spotify** again to issue a fresh token.
+  Sign in to Spotify again on this computer's add-on page.
 
   ### Voice command finds the wrong thing
 

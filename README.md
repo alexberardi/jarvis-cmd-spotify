@@ -42,10 +42,14 @@ playing. You need Spotify Premium.
 1. **Spotify Premium account** — playback APIs require Premium.
 2. **Create a Spotify Developer App** at
    [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard)
-   - Redirect URI: `https://relay.jarvisautomation.io/oauth/bounce`
+   - Redirect URI: the one shown beside the Client ID on the computer's
+     add-on page in Jarvis (your Jarvis address + `/addon-sign-in`)
    - Tick "Web API"
-3. **Paste the Client ID** in the package's settings on the Jarvis mobile app
-   (`SPOTIFY_CLIENT_ID`) and tap "Authenticate with Spotify".
+3. **Paste the Client ID** on the computer's add-on page (`SPOTIFY_CLIENT_ID`,
+   an admin sets it once for the home). Then each person clicks **Sign in**
+   for Spotify on that page; their tokens stay on that computer, in their
+   own scope, and they play by name as themselves. Someone who hasn't signed
+   in is told to.
 4. **Pair the node**: open Spotify on your phone, tap the Devices icon, and
    select **Jarvis** (or whatever you set in `SPOTIFY_DEVICE_NAME`). Pairing
    only happens once.
@@ -84,7 +88,7 @@ voice ──► command.py ─────────────────�
 | `spotify_shared/local_client.py` | HTTP client for go-librespot's localhost API (the control path) |
 | `spotify_shared/web_client.py` | Spotify Web API client (search + user playlists) |
 | `spotify_shared/auth.py` | OAuth refresh-token exchange |
-| `agents/spotify_keepalive/agent.py` | Keeps the daemon alive + refreshes OAuth tokens proactively |
+| `agents/spotify_keepalive/agent.py` | Keeps the daemon alive (the host refreshes each person's tokens) |
 
 ### Now playing on the display and in the app
 
