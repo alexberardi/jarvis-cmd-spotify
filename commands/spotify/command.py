@@ -815,10 +815,11 @@ class SpotifyCommand(IJarvisMusicCommand):
         otherwise it runs the zeroconf pairing — the user
         selects this node in their phone's Spotify app once."""
         from spotify_shared import go_librespot_manager
-        if info is None:
-            go_librespot_manager.use_zeroconf(self._device_name())
-        else:
-            go_librespot_manager.use_token(self._person_username(info), info["token"], self._device_name())
+        # shortcut: a person's own session (use_token) is off: Spotify's login5 refuses tokens from
+        # a developer app (INVALID_CREDENTIALS, go-librespot #364, also 0.8.0), and switching stops
+        # the zeroconf pairing that works. Search still uses the person's token. Turn it back on
+        # once go-librespot can log in with such a token.
+        go_librespot_manager.use_zeroconf(self._device_name())
 
     def _make_local_client(self) -> Any:
         """Build a LocalClient pointing at the daemon's HTTP API.
@@ -1046,6 +1047,11 @@ class SpotifyCommand(IJarvisMusicCommand):
         else:
             hit, err = call(lambda c: c.search(query, no_explicit=no_explicit))
 
+        if err and err.startswith("auth"):
+            return CommandResponse.error_response(
+                error_details="I couldn't reach your Spotify account. Sign in to Spotify again on this computer's add-on page.",
+                context_data={"error": "person_auth_failed", "query": query},
+            )
         if err:
             return CommandResponse.error_response(
                 error_details=f"Spotify search failed: {err}",
