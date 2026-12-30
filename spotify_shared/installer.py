@@ -231,9 +231,9 @@ def ensure_installed() -> Path:
     except Exception as e:  # offline, rate-limited, a broken archive
         if bundled_binary_path().is_file():
             # the older copy keeps the speaker working; the next start tries again
-            logger.warning("go-librespot update failed; keeping the installed one", error=str(e))
+            logger.warning("go-librespot update failed; keeping the installed one (phones may be refused until it updates; the next start tries again)", error=str(e))
             return bundled_binary_path()
-        raise RuntimeError(f"Failed to download go-librespot: {e}") from e
+        raise (e if isinstance(e, RuntimeError) else RuntimeError(f"Failed to download go-librespot: {e}")) from e
 
     _version_marker().write_text(GO_LIBRESPOT_VERSION)
     logger.info("go-librespot installed", path=str(bundled_binary_path()), version=GO_LIBRESPOT_VERSION)
