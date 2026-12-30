@@ -46,7 +46,8 @@ except ImportError:
 logger = JarvisLogger(service="cmd.spotify.installer")
 
 
-GO_LIBRESPOT_VERSION: str = "v0.7.2"
+# v0.10.8: phones' zeroconf logins pass login5 (go-librespot #458); 0.7.2 is refused (INVALID_CREDENTIALS)
+GO_LIBRESPOT_VERSION: str = "v0.10.8"
 RELEASE_URL_TEMPLATE: str = (
     "https://github.com/devgianlu/go-librespot/releases/download/"
     f"{GO_LIBRESPOT_VERSION}/{{asset}}"
@@ -119,6 +120,18 @@ def bundled_binary_path() -> Path:
     return install_dir() / "go-librespot"
 
 
+def _version_marker() -> Path:
+    return install_dir() / "VERSION"
+
+
+def _bundled_is_current() -> bool:
+    """The bundled binary is the pinned version (a node that had an older one downloads again)."""
+    try:
+        return _version_marker().read_text().strip() == GO_LIBRESPOT_VERSION
+    except OSError:
+        return False
+
+
 def binary_path() -> Path | None:
     """Resolve the go-librespot binary path, preferring our bundled copy.
 
@@ -137,7 +150,8 @@ def binary_path() -> Path | None:
 
     bundled: Path = bundled_binary_path()
     if bundled.exists() and bundled.is_file():
-        return bundled
+        # an older bundled copy is never used, nor shadowed by one on PATH: ensure_installed replaces it
+        return bundled if _bundled_is_current() else None
 
     located: str | None = shutil.which("go-librespot")
     if located:
@@ -198,7 +212,11 @@ def ensure_installed() -> Path:
             extracted_obj = tar.extractfile(member)
             if extracted_obj is None:
                 raise RuntimeError("go-librespot archive member is not a regular file")
-            bundled_binary_path().write_bytes(extracted_obj.read())
+            # swapped in by rename: writing over the running daemon's binary fails (ETXTBSY)
+            staged: Path = install_dir() / "go-librespot.new"
+            staged.write_bytes(extracted_obj.read())
+            staged.chmod(staged.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            staged.replace(bundled_binary_path())
     finally:
         try:
             archive_path.unlink()
@@ -210,7 +228,8 @@ def ensure_installed() -> Path:
         current_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH,
     )
 
-    logger.info("go-librespot installed", path=str(bundled_binary_path()))
+    _version_marker().write_text(GO_LIBRESPOT_VERSION)
+    logger.info("go-librespot installed", path=str(bundled_binary_path()), version=GO_LIBRESPOT_VERSION)
     return bundled_binary_path()
 
 

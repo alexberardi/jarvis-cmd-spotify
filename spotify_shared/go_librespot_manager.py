@@ -348,6 +348,7 @@ def _write_config(device_name: str, account: str | None = None, token: str = "")
     )
 
     yaml: str = (
+        f"# go-librespot {installer.GO_LIBRESPOT_VERSION}\n"  # a speaker from another version restarts once
         f"device_name: {device_name}\n"
         "device_type: speaker\n"
         "audio_backend: pulseaudio\n"
@@ -462,22 +463,24 @@ def use_zeroconf(device_name: str) -> int:
     account: str | None = current_account()
     if account is not None:
         stop()  # start() then wipes their dir
-    elif _advertises_everywhere() and not is_active():
-        stop()  # started before it advertised on the LAN interface only: once, never mid-song
+    elif _config_stale() and not is_active():
+        stop()  # another go-librespot version or advertise line: restart once, never mid-song
     return start(device_name)
 
 
-def _advertises_everywhere() -> bool:
-    """The running zeroconf daemon's config lacks this LAN interface's advertise line."""
+def _config_stale() -> bool:
+    """The running zeroconf daemon was started for another go-librespot version, or without this
+    LAN interface's advertise line."""
     pid: int | None = _read_pid()
-    iface: str | None = _lan_interface()
-    if pid is None or not _process_alive(pid) or not iface:
+    if pid is None or not _process_alive(pid):
         return False
     try:
         text: str = _config_yaml_path().read_text()
     except OSError:
         return False
-    return f"zeroconf_interfaces_to_advertise: [{iface}]" not in text
+    iface: str | None = _lan_interface()
+    return (f"# go-librespot {installer.GO_LIBRESPOT_VERSION}\n" not in text
+            or (iface is not None and f"zeroconf_interfaces_to_advertise: [{iface}]" not in text))
 
 
 def reset_pairing() -> None:
