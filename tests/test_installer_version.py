@@ -66,3 +66,31 @@ def test_install_replaces_by_rename_and_records_the_version(bindir: Path, monkey
     assert installer.GO_LIBRESPOT_VERSION in asked[0]
     assert path.stat().st_mode & 0o111
     assert installer.ensure_installed() == path and len(asked) == 1  # current: no download
+
+
+@pytest.mark.parametrize("body", [None, b"<html>rate limited</html>"])
+def test_a_failed_update_keeps_the_installed_binary(bindir: Path, monkeypatch: pytest.MonkeyPatch, body: bytes | None) -> None:
+    old = bindir / "go-librespot"
+    old.write_text("old")
+    (bindir / "VERSION").write_text("v0.7.2")
+
+    class Resp(io.BytesIO):
+        def __enter__(self) -> Any:
+            return self
+
+        def __exit__(self, *a: Any) -> None:
+            return None
+
+    def urlopen(url: str, timeout: int = 0) -> Resp:
+        if body is None:
+            raise OSError("offline")
+        return Resp(body)  # not a tarball
+
+    monkeypatch.setattr(installer.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(installer, "_detect_asset", lambda: installer._PlatformAsset("go-librespot_linux_x86_64.tar.gz", "go-librespot"))
+    monkeypatch.setattr(installer.platform, "system", lambda: "Linux")
+    assert installer.ensure_installed() == old and old.read_text() == "old"
+    assert (bindir / "VERSION").read_text() == "v0.7.2"  # the next start tries again
+    old.unlink()
+    with pytest.raises(RuntimeError, match="Failed to download"):
+        installer.ensure_installed()  # nothing to fall back on

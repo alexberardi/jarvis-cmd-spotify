@@ -164,32 +164,8 @@ def is_installed() -> bool:
     return binary_path() is not None
 
 
-def ensure_installed() -> Path:
-    """Return the path to go-librespot, downloading + installing if missing.
-
-    On Linux: downloads the right tarball for this platform and extracts the
-    binary into ``install_dir()``. On macOS: looks for a brew-installed
-    binary on PATH; raises if missing.
-
-    Raises RuntimeError on unsupported platforms or download failures.
-    """
-    existing: Path | None = binary_path()
-    if existing is not None:
-        return existing
-
-    if platform.system().lower() == "darwin":
-        raise RuntimeError(
-            "go-librespot is not installed. On macOS install it via Homebrew:\n"
-            "  brew install go-librespot"
-        )
-
-    asset_info: _PlatformAsset | None = _detect_asset()
-    if asset_info is None:
-        raise RuntimeError(
-            f"No go-librespot build available for {platform.system()} "
-            f"{platform.machine()}."
-        )
-
+def _download_and_swap(asset_info: _PlatformAsset) -> None:
+    """Download the pinned release and swap its binary in."""
     install_dir().mkdir(parents=True, exist_ok=True)
     download_url: str = RELEASE_URL_TEMPLATE.format(asset=asset_info.asset)
     archive_path: Path = install_dir() / asset_info.asset
@@ -223,10 +199,41 @@ def ensure_installed() -> Path:
         except OSError:
             pass
 
-    current_mode: int = bundled_binary_path().stat().st_mode
-    bundled_binary_path().chmod(
-        current_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH,
-    )
+
+def ensure_installed() -> Path:
+    """Return the path to go-librespot, downloading + installing if missing.
+
+    On Linux: downloads the right tarball for this platform and extracts the
+    binary into ``install_dir()``. On macOS: looks for a brew-installed
+    binary on PATH; raises if missing.
+
+    Raises RuntimeError on unsupported platforms or download failures.
+    """
+    existing: Path | None = binary_path()
+    if existing is not None:
+        return existing
+
+    if platform.system().lower() == "darwin":
+        raise RuntimeError(
+            "go-librespot is not installed. On macOS install it via Homebrew:\n"
+            "  brew install go-librespot"
+        )
+
+    asset_info: _PlatformAsset | None = _detect_asset()
+    if asset_info is None:
+        raise RuntimeError(
+            f"No go-librespot build available for {platform.system()} "
+            f"{platform.machine()}."
+        )
+
+    try:
+        _download_and_swap(asset_info)
+    except Exception as e:  # offline, rate-limited, a broken archive
+        if bundled_binary_path().is_file():
+            # the older copy keeps the speaker working; the next start tries again
+            logger.warning("go-librespot update failed; keeping the installed one", error=str(e))
+            return bundled_binary_path()
+        raise RuntimeError(f"Failed to download go-librespot: {e}") from e
 
     _version_marker().write_text(GO_LIBRESPOT_VERSION)
     logger.info("go-librespot installed", path=str(bundled_binary_path()), version=GO_LIBRESPOT_VERSION)
