@@ -363,3 +363,14 @@ def test_lan_interface_is_the_default_routes(monkeypatch: pytest.MonkeyPatch) ->
     assert glm._lan_interface() == "enp4s0"
     monkeypatch.setattr(glm, "open", lambda *a, **k: io.StringIO("Iface\tDestination\n"), raising=False)
     assert glm._lan_interface() is None
+
+
+def test_a_speaker_from_another_go_librespot_restarts_once_when_idle(home: Path) -> None:
+    glm.start("Jarvis")
+    cfg = home / "go-librespot" / "config.yml"
+    cfg.write_text(cfg.read_text().replace(f"# go-librespot {glm.installer.GO_LIBRESPOT_VERSION}\n", ""))  # an older speaker
+    n = len(glm._test_procs)  # type: ignore[attr-defined]
+    glm.use_zeroconf("Jarvis")
+    assert len(glm._test_procs) == n + 1  # type: ignore[attr-defined]
+    glm.use_zeroconf("Jarvis")
+    assert len(glm._test_procs) == n + 1  # type: ignore[attr-defined]  # once

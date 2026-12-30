@@ -46,7 +46,8 @@ except ImportError:
 logger = JarvisLogger(service="cmd.spotify.installer")
 
 
-GO_LIBRESPOT_VERSION: str = "v0.7.2"
+# v0.10.8: phones' zeroconf logins pass login5 (go-librespot #458); 0.7.2 is refused (INVALID_CREDENTIALS)
+GO_LIBRESPOT_VERSION: str = "v0.10.8"
 RELEASE_URL_TEMPLATE: str = (
     "https://github.com/devgianlu/go-librespot/releases/download/"
     f"{GO_LIBRESPOT_VERSION}/{{asset}}"
@@ -119,6 +120,18 @@ def bundled_binary_path() -> Path:
     return install_dir() / "go-librespot"
 
 
+def _version_marker() -> Path:
+    return install_dir() / "VERSION"
+
+
+def _bundled_is_current() -> bool:
+    """The bundled binary is the pinned version (a node that had an older one downloads again)."""
+    try:
+        return _version_marker().read_text().strip() == GO_LIBRESPOT_VERSION
+    except OSError:
+        return False
+
+
 def binary_path() -> Path | None:
     """Resolve the go-librespot binary path, preferring our bundled copy.
 
@@ -137,7 +150,8 @@ def binary_path() -> Path | None:
 
     bundled: Path = bundled_binary_path()
     if bundled.exists() and bundled.is_file():
-        return bundled
+        # an older bundled copy is never used, nor shadowed by one on PATH: ensure_installed replaces it
+        return bundled if _bundled_is_current() else None
 
     located: str | None = shutil.which("go-librespot")
     if located:
@@ -148,6 +162,42 @@ def binary_path() -> Path | None:
 
 def is_installed() -> bool:
     return binary_path() is not None
+
+
+def _download_and_swap(asset_info: _PlatformAsset) -> None:
+    """Download the pinned release and swap its binary in."""
+    install_dir().mkdir(parents=True, exist_ok=True)
+    download_url: str = RELEASE_URL_TEMPLATE.format(asset=asset_info.asset)
+    archive_path: Path = install_dir() / asset_info.asset
+
+    logger.info("Downloading go-librespot", url=download_url)
+    try:
+        with urllib.request.urlopen(download_url, timeout=120) as resp:
+            archive_path.write_bytes(resp.read())
+    except Exception as e:
+        raise RuntimeError(f"Failed to download go-librespot: {e}") from e
+
+    logger.info("Extracting go-librespot archive", path=str(archive_path))
+    try:
+        with tarfile.open(archive_path, "r:*") as tar:
+            member = _find_binary_member(tar, asset_info.archive_member)
+            if member is None:
+                raise RuntimeError(
+                    f"go-librespot binary not found inside {asset_info.asset}"
+                )
+            extracted_obj = tar.extractfile(member)
+            if extracted_obj is None:
+                raise RuntimeError("go-librespot archive member is not a regular file")
+            # swapped in by rename: writing over the running daemon's binary fails (ETXTBSY)
+            staged: Path = install_dir() / "go-librespot.new"
+            staged.write_bytes(extracted_obj.read())
+            staged.chmod(staged.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            staged.replace(bundled_binary_path())
+    finally:
+        try:
+            archive_path.unlink()
+        except OSError:
+            pass
 
 
 def ensure_installed() -> Path:
@@ -176,41 +226,17 @@ def ensure_installed() -> Path:
             f"{platform.machine()}."
         )
 
-    install_dir().mkdir(parents=True, exist_ok=True)
-    download_url: str = RELEASE_URL_TEMPLATE.format(asset=asset_info.asset)
-    archive_path: Path = install_dir() / asset_info.asset
-
-    logger.info("Downloading go-librespot", url=download_url)
     try:
-        with urllib.request.urlopen(download_url, timeout=120) as resp:
-            archive_path.write_bytes(resp.read())
-    except Exception as e:
-        raise RuntimeError(f"Failed to download go-librespot: {e}") from e
+        _download_and_swap(asset_info)
+    except Exception as e:  # offline, rate-limited, a broken archive
+        if bundled_binary_path().is_file():
+            # the older copy keeps the speaker working; the next start tries again
+            logger.warning("go-librespot update failed; keeping the installed one (phones may be refused until it updates; the next start tries again)", error=str(e))
+            return bundled_binary_path()
+        raise (e if isinstance(e, RuntimeError) else RuntimeError(f"Failed to download go-librespot: {e}")) from e
 
-    logger.info("Extracting go-librespot archive", path=str(archive_path))
-    try:
-        with tarfile.open(archive_path, "r:*") as tar:
-            member = _find_binary_member(tar, asset_info.archive_member)
-            if member is None:
-                raise RuntimeError(
-                    f"go-librespot binary not found inside {asset_info.asset}"
-                )
-            extracted_obj = tar.extractfile(member)
-            if extracted_obj is None:
-                raise RuntimeError("go-librespot archive member is not a regular file")
-            bundled_binary_path().write_bytes(extracted_obj.read())
-    finally:
-        try:
-            archive_path.unlink()
-        except OSError:
-            pass
-
-    current_mode: int = bundled_binary_path().stat().st_mode
-    bundled_binary_path().chmod(
-        current_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH,
-    )
-
-    logger.info("go-librespot installed", path=str(bundled_binary_path()))
+    _version_marker().write_text(GO_LIBRESPOT_VERSION)
+    logger.info("go-librespot installed", path=str(bundled_binary_path()), version=GO_LIBRESPOT_VERSION)
     return bundled_binary_path()
 
 
