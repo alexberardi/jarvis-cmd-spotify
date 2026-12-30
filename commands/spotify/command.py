@@ -429,6 +429,20 @@ class SpotifyCommand(IJarvisMusicCommand):
                 friendly_name="Spotify Client ID",
             ),
             JarvisSecret(
+                "SPOTIFY_DEVICE_NAME",
+                "Name shown for this node in your Spotify app's Devices list (default: Jarvis)",
+                "integration", "string",
+                is_sensitive=False, required=False,
+                friendly_name="Device Name",
+            ),
+        ]
+
+    @property
+    def all_possible_secrets(self) -> list[IJarvisSecret]:
+        """Every setting, the sign-in's tokens included: kept (and removed on uninstall) but never
+        asked for on a setup page, since the sign-in fills them in."""
+        return self.required_secrets + [
+            JarvisSecret(
                 "SPOTIFY_ACCESS_TOKEN",
                 "This person's OAuth access token, from the add-on page's sign-in (managed automatically)",
                 "user", "string",
@@ -441,13 +455,6 @@ class SpotifyCommand(IJarvisMusicCommand):
                 "user", "string",
                 is_sensitive=True, required=False,
                 friendly_name="Refresh Token",
-            ),
-            JarvisSecret(
-                "SPOTIFY_DEVICE_NAME",
-                "Name shown for this node in your Spotify app's Devices list (default: Jarvis)",
-                "integration", "string",
-                is_sensitive=False, required=False,
-                friendly_name="Device Name",
             ),
         ]
 

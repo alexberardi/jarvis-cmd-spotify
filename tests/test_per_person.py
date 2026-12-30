@@ -79,11 +79,16 @@ def _play(cmd: SpotifyCommand) -> Any:
 
 def test_token_secrets_are_declared_per_user(cmd: Any) -> None:
     # the host's token refresh and the add-on page's "signed in" read the refresh token's declared scope
-    scopes = {s.key: s.scope for s in cmd.required_secrets}
+    scopes = {s.key: s.scope for s in cmd.all_possible_secrets}
     assert scopes["SPOTIFY_ACCESS_TOKEN"] == "user"
     assert scopes["SPOTIFY_REFRESH_TOKEN"] == "user"
     assert scopes["SPOTIFY_CLIENT_ID"] == "integration"  # household, set by an admin
     assert scopes["SPOTIFY_DEVICE_NAME"] == "integration"
+
+
+def test_setup_page_never_asks_for_the_tokens(cmd: Any) -> None:
+    # the sign-in fills them in; the page shows only what a person types or picks
+    assert {s.key for s in cmd.required_secrets} == {"SPOTIFY_CLIENT_ID", "SPOTIFY_DEVICE_NAME"}
 
 
 def test_sign_in_is_stored_in_the_persons_scope(cmd: Any) -> None:
