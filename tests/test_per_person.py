@@ -135,7 +135,8 @@ def test_resume_without_a_sign_in_still_plays(cmd: Any, daemon: Any) -> None:
     daemon[1].assert_called_once_with("Jarvis")
 
 
-def test_each_person_plays_as_themselves(cmd: Any, daemon: Any, caplog: pytest.LogCaptureFixture) -> None:
+def test_each_person_searches_as_themselves_on_the_pairing(cmd: Any, daemon: Any, caplog: pytest.LogCaptureFixture) -> None:
+    # use_token is off (login5 refuses developer-app tokens): the speaker stays on its zeroconf pairing
     _sign_in(cmd, 7, TOKEN)
     _sign_in(cmd, 8, "BQ-other")
     use_token, use_zeroconf = daemon
@@ -147,13 +148,10 @@ def test_each_person_plays_as_themselves(cmd: Any, daemon: Any, caplog: pytest.L
         assert _play(cmd).success
         jarvis_command_sdk.set_current_user_id(8)
         assert _play(cmd).success
-    assert [c.args for c in use_token.call_args_list] == [
-        ("spotty7", TOKEN, "Jarvis"), ("spotty7", TOKEN, "Jarvis"), ("spotty8", "BQ-other", "Jarvis"),
-    ]
-    clients[TOKEN].me.assert_called_once()  # the username is looked up once per person
+    use_token.assert_not_called()
+    assert [c.args for c in use_zeroconf.call_args_list] == [("Jarvis",)] * 3
     clients[TOKEN].search.assert_called()
     clients["BQ-other"].search.assert_called_once()
-    use_zeroconf.assert_not_called()
     assert TOKEN not in caplog.text
 
 
@@ -164,7 +162,7 @@ def test_expired_token_is_refreshed_before_playing(cmd: Any, daemon: Any) -> Non
          patch("spotify_shared.web_client.SpotifyClient", return_value=_client()):
         assert _play(cmd).success
     refresh.assert_called_once_with(client_id="cid", refresh_token="R")
-    assert daemon[0].call_args.args == ("spotty7", TOKEN, "Jarvis")
+    daemon[1].assert_called_with("Jarvis")  # on the pairing; the refreshed token searches
     rows = cmd._storage.rows
     assert rows[("SPOTIFY_ACCESS_TOKEN", "user", 7)] == TOKEN
     assert rows[("SPOTIFY_REFRESH_TOKEN", "user", 7)] == "R2"
@@ -189,8 +187,9 @@ def test_bad_person_token_is_an_error_not_a_crash(cmd: Any, daemon: Any) -> None
     from spotify_shared.web_client import SpotifyAuthError
     _sign_in(cmd, 7, TOKEN)
     client = _client()
-    client.me.side_effect = SpotifyAuthError("401")
-    with patch("spotify_shared.web_client.SpotifyClient", return_value=client):
+    client.search.side_effect = SpotifyAuthError("401")  # revoked, and the refresh fails too
+    with patch("spotify_shared.web_client.SpotifyClient", return_value=client), \
+         patch("spotify_shared.auth.refresh_access_token", return_value=None):
         resp = _play(cmd)
     assert not resp.success
     assert resp.context_data["error"] == "person_auth_failed"
@@ -214,6 +213,8 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(glm, "_config_root", lambda: tmp_path)
     monkeypatch.setattr(glm.installer, "ensure_installed", lambda: Path("/bin/go-librespot"))
     monkeypatch.setattr(glm, "_default_env", lambda: {})
+    monkeypatch.setattr(glm, "_lan_interface", lambda: "eth0")
+    monkeypatch.setattr(glm, "is_active", lambda: False)
     procs: list[MagicMock] = []
     alive: set[int] = set()
 
@@ -326,3 +327,39 @@ def test_restart_during_a_person_session_wipes_their_dir(home: Path) -> None:
     assert list((home / "accounts").iterdir()) == []
     assert glm.current_account() is None
     assert json.loads(pairing.read_text())["credentials"]["data"] == "blob"
+
+
+def test_the_speaker_is_advertised_on_the_lan_interface_only(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    glm.start("Jarvis")
+    assert "zeroconf_interfaces_to_advertise: [eth0]\n" in (home / "go-librespot" / "config.yml").read_text()
+    glm.stop()
+    monkeypatch.setattr(glm, "_lan_interface", lambda: None)  # unknown: every interface, as before
+    glm.start("Jarvis")
+    assert "zeroconf_interfaces_to_advertise" not in (home / "go-librespot" / "config.yml").read_text()
+
+
+def test_a_speaker_advertising_everywhere_restarts_once_when_idle(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(glm, "_lan_interface", lambda: None)
+    glm.start("Jarvis")  # an older speaker: no advertise line
+    monkeypatch.setattr(glm, "_lan_interface", lambda: "eth0")
+    monkeypatch.setattr(glm, "is_active", lambda: True)
+    n = len(glm._test_procs)  # type: ignore[attr-defined]
+    glm.use_zeroconf("Jarvis")
+    assert len(glm._test_procs) == n  # type: ignore[attr-defined]  # never mid-song
+    monkeypatch.setattr(glm, "is_active", lambda: False)
+    glm.use_zeroconf("Jarvis")
+    assert len(glm._test_procs) == n + 1  # type: ignore[attr-defined]
+    assert "zeroconf_interfaces_to_advertise: [eth0]\n" in (home / "go-librespot" / "config.yml").read_text()
+    glm.use_zeroconf("Jarvis")
+    assert len(glm._test_procs) == n + 1  # type: ignore[attr-defined]  # once
+
+
+def test_lan_interface_is_the_default_routes(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    table = ("Iface\tDestination\tGateway\n"
+             "docker0\t000011AC\t00000000\n"
+             "enp4s0\t00000000\t0100000A\n")
+    monkeypatch.setattr(glm, "open", lambda *a, **k: io.StringIO(table), raising=False)
+    assert glm._lan_interface() == "enp4s0"
+    monkeypatch.setattr(glm, "open", lambda *a, **k: io.StringIO("Iface\tDestination\n"), raising=False)
+    assert glm._lan_interface() is None

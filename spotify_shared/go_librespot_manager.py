@@ -290,6 +290,27 @@ def stop() -> None:
     _clear_pid()
 
 
+def _lan_interface() -> str | None:
+    """The interface of the default route: zeroconf advertises only there, so a phone never gets
+    a Docker bridge or VPN address for the speaker it can't reach (and drops it from Devices)."""
+    name: str | None = None
+    try:
+        with open("/proc/net/route") as f:  # Linux
+            for line in f.readlines()[1:]:
+                cols = line.split()
+                if len(cols) > 2 and cols[1] == "00000000":
+                    name = cols[0]
+                    break
+    except OSError:
+        try:  # macOS
+            out = subprocess.run(["route", "-n", "get", "default"], capture_output=True, text=True, timeout=5).stdout
+            m = re.search(r"interface:\s*(\S+)", out)
+            name = m.group(1) if m else None
+        except (OSError, subprocess.SubprocessError):
+            name = None
+    return name if name and re.fullmatch(r"[A-Za-z0-9._-]+", name) else None
+
+
 def _write_config(device_name: str, account: str | None = None, token: str = "") -> Path:
     """Render config.yml for go-librespot.
 
@@ -335,7 +356,8 @@ def _write_config(device_name: str, account: str | None = None, token: str = "")
         "initial_volume: 100\n"
         "normalisation_disabled: false\n"
         "log_level: info\n"
-        f"{credentials}"
+        + (f"zeroconf_interfaces_to_advertise: [{iface}]\n" if (iface := _lan_interface()) else "")
+        + f"{credentials}"
         "server:\n"
         "  enabled: true\n"
         f"  address: {API_HOST}\n"
@@ -440,7 +462,22 @@ def use_zeroconf(device_name: str) -> int:
     account: str | None = current_account()
     if account is not None:
         stop()  # start() then wipes their dir
+    elif _advertises_everywhere() and not is_active():
+        stop()  # started before it advertised on the LAN interface only: once, never mid-song
     return start(device_name)
+
+
+def _advertises_everywhere() -> bool:
+    """The running zeroconf daemon's config lacks this LAN interface's advertise line."""
+    pid: int | None = _read_pid()
+    iface: str | None = _lan_interface()
+    if pid is None or not _process_alive(pid) or not iface:
+        return False
+    try:
+        text: str = _config_yaml_path().read_text()
+    except OSError:
+        return False
+    return f"zeroconf_interfaces_to_advertise: [{iface}]" not in text
 
 
 def reset_pairing() -> None:

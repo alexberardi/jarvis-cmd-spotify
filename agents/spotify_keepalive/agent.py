@@ -141,8 +141,10 @@ class SpotifyKeepaliveAgent(IJarvisAgent):
                     from_sink=last_sink, to_sink=current_sink,
                 )
                 pid = go_librespot_manager.restart(device_name=device_name)
+            elif go_librespot_manager.current_account():
+                pid = go_librespot_manager.start(device_name=device_name)  # a person's session, playing
             else:
-                pid = go_librespot_manager.start(device_name=device_name)
+                pid = go_librespot_manager.use_zeroconf(device_name)  # re-advertises an older speaker once
         except GoLibrespotMissingError as e:
             logger.warning(
                 "go-librespot binary not available; pairing will fail until "
