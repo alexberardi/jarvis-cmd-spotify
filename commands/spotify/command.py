@@ -841,11 +841,18 @@ class SpotifyCommand(IJarvisMusicCommand):
         their phone's Spotify app and go-librespot has established a session.
         On every subsequent call after first pairing, this returns true on
         the first poll because credentials are cached.
+
+        Never paired: stop after the first poll. Only someone tapping the
+        node in the Spotify app pairs it, so waiting out the deadline just
+        delays the "pair this node" answer by 12 s.
         """
+        from spotify_shared import go_librespot_manager
         deadline: float = time.monotonic() + _READY_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
             if local_client.is_ready():
                 return True
+            if not go_librespot_manager.has_cached_credentials():
+                return False
             time.sleep(_READY_POLL_SECONDS)
         return False
 
